@@ -25,12 +25,30 @@ public final class McpServerMain {
     private McpServerMain() {
     }
 
-    public static void main(String[] args) throws InterruptedException {
+    public static void main(String[] args) throws Exception {
         System.setProperty("java.awt.headless", "true");
         Locale.setDefault(Locale.ROOT);
 
         SessionManager sessions = new SessionManager(SessionManager.Config.fromEnvironment());
         PhasorTools tools = new PhasorTools(sessions);
+
+        Integer httpPort = httpPort(args);
+        if (httpPort != null) {
+            String host = option(args, "--host", System.getenv("PHASOR_HTTP_HOST"), "127.0.0.1");
+            if (!host.equals("127.0.0.1") && !host.equals("localhost") && !host.equals("::1")) {
+                LOG.warn("Listening on {} without authentication: anyone who can reach the port can run "
+                        + "simulations. Put it behind a reverse proxy that authenticates.", host);
+            }
+            HttpTransportLauncher http = HttpTransportLauncher.start(host, httpPort, tools, INSTRUCTIONS);
+            Runtime.getRuntime().addShutdownHook(new Thread(() -> {
+                http.close();
+                sessions.close();
+            }));
+            LOG.info("Phasor MCP server ready ({} tools) on http://{}:{}{}", tools.all().size(), host, http.port(),
+                    HttpTransportLauncher.ENDPOINT);
+            http.await();
+            return;
+        }
 
         CountDownLatch inputClosed = new CountDownLatch(1);
         InputStream in = new FilterInputStream(System.in) {
@@ -69,7 +87,45 @@ public final class McpServerMain {
         System.exit(0);
     }
 
-    private static final String INSTRUCTIONS = """
+    /** Port from {@code --http [port]} / {@code --http=port} or PHASOR_HTTP_PORT; null means stdio. */
+    private static Integer httpPort(String[] args) {
+        for (int i = 0; i < args.length; i++) {
+            String a = args[i];
+            if (a.equals("--http")) {
+                boolean hasValue = i + 1 < args.length && !args[i + 1].startsWith("--");
+                return parsePort(hasValue ? args[i + 1] : System.getenv().getOrDefault("PHASOR_HTTP_PORT", "8080"));
+            } else if (a.startsWith("--http=")) {
+                return parsePort(a.substring("--http=".length()));
+            }
+        }
+        String env = System.getenv("PHASOR_HTTP_PORT");
+        return env == null || env.isBlank() ? null : parsePort(env);
+    }
+
+    private static int parsePort(String s) {
+        try {
+            int port = Integer.parseInt(s.trim());
+            if (port < 0 || port > 65535) {
+                throw new NumberFormatException();
+            }
+            return port;
+        } catch (NumberFormatException e) {
+            throw new IllegalArgumentException("invalid HTTP port '" + s + "'");
+        }
+    }
+
+    private static String option(String[] args, String name, String env, String fallback) {
+        for (int i = 0; i < args.length; i++) {
+            if (args[i].equals(name) && i + 1 < args.length) {
+                return args[i + 1];
+            } else if (args[i].startsWith(name + "=")) {
+                return args[i].substring(name.length() + 1);
+            }
+        }
+        return env == null || env.isBlank() ? fallback : env;
+    }
+
+    static final String INSTRUCTIONS = """
             Phasor is a deterministic 2D wave-physics sandbox (finite-difference time-domain). Use it instead of \
             estimating wave behaviour. Workflow: create_simulation -> add_geometry / add_source / add_probe -> \
             run_simulation -> inspect_field (image + numbers) and get_probe_data (spectra). Units are SI; x points \

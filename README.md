@@ -4,8 +4,8 @@ A stateful [MCP](https://modelcontextprotocol.io) server that gives an LLM a det
 based on the finite-difference time-domain (FDTD) method. An LLM cannot integrate a PDE in its head; with Phasor it can
 build a scene, run it, and read back images and numbers like an engineer would.
 
-**Status:** Phases 1 and 2 (2D acoustics and 2D TM<sub>z</sub> electromagnetics, stdio transport). Streamable HTTP
-and performance work are planned (Phase 3). 3D is out of scope.
+**Status:** Phases 1 and 2 (2D acoustics and 2D TM<sub>z</sub> electromagnetics; stdio and Streamable HTTP
+transports). Performance work is planned (Phase 3). 3D is out of scope.
 
 ## What it simulates
 
@@ -67,6 +67,18 @@ Requires JDK 21 and Maven.
 mvn package            # runs the tests and builds target/phasor-0.1.0-SNAPSHOT-all.jar
 java -jar target/phasor-0.1.0-SNAPSHOT-all.jar   # speaks MCP on stdin/stdout, logs to stderr
 ```
+
+### Streamable HTTP (remote hosting)
+
+```bash
+java -jar target/phasor-0.1.0-SNAPSHOT-all.jar --http 8080      # http://127.0.0.1:8080/mcp
+java -jar target/phasor-0.1.0-SNAPSHOT-all.jar --http 8080 --host 0.0.0.0
+```
+
+`PHASOR_HTTP_PORT` / `PHASOR_HTTP_HOST` are equivalent to the flags (setting the port variable alone selects HTTP).
+The default bind address is loopback. **There is no authentication**: when binding another address, put the server
+behind a reverse proxy that authenticates and terminates TLS. Point a client at `http://host:8080/mcp`
+(VS Code: `{"type": "http", "url": "http://127.0.0.1:8080/mcp"}`).
 
 ### MCP client configuration
 
