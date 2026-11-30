@@ -19,7 +19,18 @@ public final class Simulation {
 
     public record Params(double lengthX, double lengthY, double fMax, double pointsPerWavelength, Material medium,
                          Walls walls, double maxSpeed, double minSpeed, double cfl, int absorberCells,
-                         long maxCells) {
+                         long maxCells, Physics physics) {
+
+        public Params(double lengthX, double lengthY, double fMax, double pointsPerWavelength, Material medium,
+                      Walls walls, double maxSpeed, double minSpeed, double cfl, int absorberCells, long maxCells) {
+            this(lengthX, lengthY, fMax, pointsPerWavelength, medium, walls, maxSpeed, minSpeed, cfl, absorberCells,
+                    maxCells, Physics.ACOUSTIC);
+        }
+
+        public Params withMaxCells(long cells) {
+            return new Params(lengthX, lengthY, fMax, pointsPerWavelength, medium, walls, maxSpeed, minSpeed, cfl,
+                    absorberCells, cells, physics);
+        }
     }
 
     public record GeometryEntry(String id, Shape shape, Material requested, Material effective, int cells,
@@ -37,6 +48,7 @@ public final class Simulation {
     private final float[] rhoP;
     private final float[] cP;
     private final float[] sigP;
+    private final float[] pLossP;
     private final List<GeometryEntry> geometry = new ArrayList<>();
     private final List<Source> sources = new ArrayList<>();
     private final List<Probe> probes = new ArrayList<>();
@@ -55,6 +67,7 @@ public final class Simulation {
         rhoP = new float[n];
         cP = new float[n];
         sigP = new float[n];
+        pLossP = new float[n];
     }
 
     /** Validates parameters and derives the grid (dx, dt, padding) without allocating any field memory. */
@@ -150,9 +163,12 @@ public final class Simulation {
         Material eff = material;
         if (material.c() > params.maxSpeed()) {
             // preserve impedance rho*c (hence reflection) while respecting the CFL limit
-            eff = new Material(material.name(), material.rho() * material.c() / params.maxSpeed(),
-                    params.maxSpeed(), material.damping());
-            warnings.add(("sound speed %.0f m/s exceeds max_speed %.0f m/s (CFL limit): using c=%.0f and "
+            eff = material.withSpeedLimit(params.maxSpeed());
+            warnings.add(params.physics() == Physics.EM
+                    ? ("wave speed %.4g m/s exceeds max_speed %.4g m/s (CFL limit): using c=%.4g so that the "
+                    + "impedance, and therefore reflection, is preserved.").formatted(material.c(),
+                    params.maxSpeed(), params.maxSpeed())
+                    : ("sound speed %.0f m/s exceeds max_speed %.0f m/s (CFL limit): using c=%.0f and "
                     + "rho=%.4g so that impedance rho*c, and therefore reflection, is preserved. Transmission "
                     + "through thick solids is not modelled accurately; set a higher max_speed in "
                     + "create_simulation if needed.").formatted(material.c(), params.maxSpeed(),
@@ -387,6 +403,7 @@ public final class Simulation {
         java.util.Arrays.fill(rhoP, (float) air.rho());
         java.util.Arrays.fill(cP, (float) air.c());
         java.util.Arrays.fill(sigP, (float) air.damping());
+        java.util.Arrays.fill(pLossP, (float) air.pLoss());
         int nx = grid.nx();
         for (GeometryEntry g : geometry) {
             Material m = g.effective();
@@ -395,10 +412,11 @@ public final class Simulation {
                 rhoP[k] = (float) m.rho();
                 cP[k] = (float) m.c();
                 sigP[k] = (float) m.damping();
+                pLossP[k] = (float) m.pLoss();
                 return 0;
             });
         }
-        solver.rebuild(rhoP, cP, sigP);
+        solver.rebuild(rhoP, cP, sigP, pLossP);
         materialsDirty = false;
     }
 

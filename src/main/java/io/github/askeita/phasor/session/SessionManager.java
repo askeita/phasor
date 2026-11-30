@@ -83,9 +83,7 @@ public final class SessionManager implements AutoCloseable {
             throw new PhasorException(("session limit reached (%d active simulations). Call delete_simulation on one "
                     + "you no longer need; active ids: %s").formatted(config.maxSessions(), sessions.keySet()));
         }
-        Simulation.Params params = new Simulation.Params(base.lengthX(), base.lengthY(), base.fMax(),
-                base.pointsPerWavelength(), base.medium(), base.walls(), base.maxSpeed(), base.minSpeed(),
-                base.cfl(), base.absorberCells(), config.maxCells());
+        Simulation.Params params = base.withMaxCells(config.maxCells());
         GridSpec grid = Simulation.planGrid(params);
         long needed = AcousticSolver.estimateBytes(grid);
         long used = memoryInUse();

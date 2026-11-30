@@ -75,6 +75,88 @@ public sealed interface Shape {
         }
     }
 
+    /**
+     * Biconvex lens: two circular arcs spanning the given aperture with the given centre thickness. The optical axis
+     * points along {@code axisDeg} (0 = +x). The refractive index comes from the material you give it.
+     */
+    final class Lens implements Shape {
+        private final double x;
+        private final double y;
+        private final double aperture;
+        private final double thickness;
+        private final double axisDeg;
+        private final Polygon outline;
+
+        public Lens(double x, double y, double aperture, double thickness, double axisDeg) {
+            if (!(aperture > 0) || !(thickness > 0)) {
+                throw new IllegalArgumentException("lens aperture and thickness must be > 0");
+            }
+            if (thickness >= aperture) {
+                throw new IllegalArgumentException("lens thickness must be smaller than its aperture");
+            }
+            this.x = x;
+            this.y = y;
+            this.aperture = aperture;
+            this.thickness = thickness;
+            this.axisDeg = axisDeg;
+            this.outline = buildOutline();
+        }
+
+        /** Radius of curvature of each surface. */
+        public double curvatureRadius() {
+            double h = aperture / 2;
+            double s = thickness / 2;
+            return (h * h + s * s) / (2 * s);
+        }
+
+        /** Thin-lens focal length (lensmaker's equation) for a lens of refractive index n relative to its surroundings. */
+        public double focalLength(double n) {
+            return curvatureRadius() / (2 * (n - 1));
+        }
+
+        private Polygon buildOutline() {
+            int n = 48;
+            double r = curvatureRadius();
+            double h = aperture / 2;
+            double s = thickness / 2;
+            double cos = Math.cos(Math.toRadians(axisDeg));
+            double sin = Math.sin(Math.toRadians(axisDeg));
+            List<double[]> pts = new java.util.ArrayList<>();
+            for (int i = 0; i <= n; i++) {
+                double u = -h + 2 * h * i / n;
+                double a = -(r - s) + Math.sqrt(r * r - u * u);
+                pts.add(new double[]{x + a * cos - u * sin, y + a * sin + u * cos});
+            }
+            for (int i = n; i >= 0; i--) {
+                double u = -h + 2 * h * i / n;
+                double a = (r - s) - Math.sqrt(r * r - u * u);
+                pts.add(new double[]{x + a * cos - u * sin, y + a * sin + u * cos});
+            }
+            return new Polygon(pts);
+        }
+
+        @Override
+        public boolean contains(double px, double py) {
+            return outline.contains(px, py);
+        }
+
+        @Override
+        public double[] bounds() {
+            return outline.bounds();
+        }
+
+        @Override
+        public java.awt.Shape toAwt() {
+            return outline.toAwt();
+        }
+
+        @Override
+        public String describe() {
+            return "lens at (%.4g, %.4g) aperture=%.4g thickness=%.4g axis=%.1f deg, surface radius %.4g m"
+                    .formatted(x, y, aperture, thickness, axisDeg, curvatureRadius());
+        }
+    }
+
     record Polygon(List<double[]> points) implements Shape {
         public Polygon {
             if (points.size() < 3) {

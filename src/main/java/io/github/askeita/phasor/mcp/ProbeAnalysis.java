@@ -45,7 +45,7 @@ final class ProbeAnalysis {
             sumSq += (double) v * v;
             maxAbs = Math.max(maxAbs, Math.abs(v));
         }
-        out.put("latest_pressure", r(p.latest()));
+        out.put("latest_" + sim.params().physics().fieldName(), r(p.latest()));
         out.put("window_rms", r(Math.sqrt(sumSq / w.length)));
         out.put("window_max_abs", r(maxAbs));
         out.put("window_s", r(w.length * sim.grid().dt()));
@@ -80,7 +80,7 @@ final class ProbeAnalysis {
         series.put("interval_s", r(stride * dt));
         series.put("note", stride > 1 ? "each value is the largest-magnitude sample of " + stride + " consecutive samples"
                 : "every simulation step");
-        series.put("pressure", values);
+        series.put(sim.params().physics().fieldName(), values);
         out.put("time_series", series);
 
         if (includeSpectrum && w.length >= MIN_FFT_SAMPLES) {

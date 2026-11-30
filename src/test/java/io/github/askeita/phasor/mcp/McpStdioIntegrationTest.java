@@ -113,7 +113,40 @@ class McpStdioIntegrationTest {
         assertFalse(ok(call("create_simulation", Map.of("domain_width_m", -1.0, "domain_height_m", 3.0,
                 "f_max_hz", 500.0))));
         assertFalse(ok(call("create_simulation", Map.of("domain_width_m", 1.0, "domain_height_m", 1.0,
-                "f_max_hz", 500.0, "mode", "em"))));
+                "f_max_hz", 500.0, "mode", "quantum"))));
+    }
+
+    @Test
+    void electromagneticWorkflowWithLens() throws Exception {
+        McpSchema.CallToolResult created = call("create_simulation", Map.of("mode", "em", "domain_width_m", 0.5,
+                "domain_height_m", 0.4, "f_max_hz", 3.0e9, "max_refractive_index", 1.5));
+        assertTrue(ok(created), created.toString());
+        Map<String, Object> info = text(created);
+        assertEquals("em", info.get("mode"));
+        String id = (String) info.get("simulation_id");
+
+        McpSchema.CallToolResult lens = call("add_geometry", Map.of("simulation_id", id, "shape", "lens",
+                "x", 0.25, "y", 0.2, "aperture", 0.2, "thickness", 0.05, "refractive_index", 1.5));
+        assertTrue(ok(lens), lens.toString());
+        assertTrue(((Number) text(lens).get("focal_length_m")).doubleValue() > 0);
+        assertFalse(ok(call("add_geometry", Map.of("simulation_id", id, "shape", "rect", "x", 0.0, "y", 0.0,
+                "width", 0.1, "height", 0.1, "rho", 1.0, "c", 340.0))), "acoustic args rejected in em mode");
+
+        assertTrue(ok(call("add_source", Map.of("simulation_id", id, "type", "point", "x", 0.1, "y", 0.2,
+                "frequency_hz", 2.4e9))));
+        McpSchema.CallToolResult run = call("run_simulation", Map.of("simulation_id", id, "steps", 300));
+        assertTrue(ok(run), run.toString());
+        assertTrue(((Number) text(run).get("ez_max")).doubleValue() > 0);
+
+        McpSchema.CallToolResult img = call("inspect_field", Map.of("simulation_id", id, "field", "ez"));
+        assertTrue(ok(img), img.toString());
+        assertEquals(1, img.content().stream().filter(McpSchema.ImageContent.class::isInstance).count());
+        assertTrue(((String) text(img).get("unit")).contains("V/m"));
+
+        McpSchema.CallToolResult materials = call("list_materials", Map.of("mode", "em"));
+        assertTrue(ok(materials));
+        assertTrue(materials.content().toString().contains("epsilon_r"));
+        call("delete_simulation", Map.of("simulation_id", id));
     }
 
     @Test

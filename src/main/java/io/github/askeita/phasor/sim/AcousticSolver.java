@@ -19,6 +19,8 @@ public final class AcousticSolver {
     private static final int SPONGE_ORDER = 3;
     /** Target normal-incidence round-trip reflection of the damping layer. */
     private static final double SPONGE_REFLECTION = 1e-4;
+    /** Loss per time step above which a cell is a perfect conductor. */
+    private static final double CONDUCTOR_LIMIT = 50;
 
     private final GridSpec grid;
     private final Walls walls;
@@ -38,6 +40,7 @@ public final class AcousticSolver {
     private float[] rhoP;
     private float[] cP;
     private float[] sigP;
+    private float[] pLossP;
 
     private float[] accP2;
     private float[] accIx;
@@ -66,7 +69,7 @@ public final class AcousticSolver {
         long total = g.totalCells();
         long phys = g.physicalCells();
         // p, cap, cbp + 2 face arrays each for v, ca, cb  (~ 3 + 6*(1+1/NX) floats), 3 material and 3 accumulator arrays
-        return 4L * (total * 9 + total / 2 + phys * 6 + 2L * (g.totalNx() + g.totalNy()) * 6);
+        return 4L * (total * 9 + total / 2 + phys * 7 + 2L * (g.totalNx() + g.totalNy()) * 6);
     }
 
     public GridSpec grid() {
@@ -75,9 +78,19 @@ public final class AcousticSolver {
 
     /** Rebuilds update coefficients from the physical-domain material grids (row-major nx*ny). */
     public void rebuild(float[] rho, float[] c, float[] sigma) {
+        rebuild(rho, c, sigma, null);
+    }
+
+    /**
+     * As {@link #rebuild(float[], float[], float[])} with an extra loss rate on the primary field only (electric
+     * conductivity over permittivity in EM). Cells with a loss rate so high that the field cannot move
+     * (good conductors) are forced to zero, i.e. treated as perfect conductors.
+     */
+    public void rebuild(float[] rho, float[] c, float[] sigma, float[] pLoss) {
         this.rhoP = rho;
         this.cP = c;
         this.sigP = sigma;
+        this.pLossP = pLoss;
         double dt = grid.dt();
         double dx = grid.dx();
 
@@ -86,7 +99,12 @@ public final class AcousticSolver {
                 int k = j * nxT + i;
                 double r = rho(i, j);
                 double cc = cLocal(i, j);
-                double h = 0.5 * sigma(i, j) * dt;
+                double h = 0.5 * (sigma(i, j) + primaryLoss(i, j)) * dt;
+                if (h > CONDUCTOR_LIMIT) {
+                    cap[k] = 0;
+                    cbp[k] = 0;
+                    continue;
+                }
                 cap[k] = (float) ((1 - h) / (1 + h));
                 cbp[k] = (float) (r * cc * cc * dt / dx / (1 + h));
             }
@@ -157,6 +175,10 @@ public final class AcousticSolver {
 
     private double cLocal(int i, int j) {
         return cP[physIndex(i, j)];
+    }
+
+    private double primaryLoss(int i, int j) {
+        return pLossP == null ? 0 : pLossP[physIndex(i, j)];
     }
 
     private double sigma(int i, int j) {

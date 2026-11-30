@@ -4,37 +4,47 @@ A stateful [MCP](https://modelcontextprotocol.io) server that gives an LLM a det
 based on the finite-difference time-domain (FDTD) method. An LLM cannot integrate a PDE in its head; with Phasor it can
 build a scene, run it, and read back images and numbers like an engineer would.
 
-**Status:** Phase 1 (2D acoustics, stdio transport). 2D TM<sub>z</sub> electromagnetics, CPML boundaries, Streamable
-HTTP and performance work are planned (Phases 2 and 3). 3D is out of scope.
+**Status:** Phases 1 and 2 (2D acoustics and 2D TM<sub>z</sub> electromagnetics, stdio transport). Streamable HTTP
+and performance work are planned (Phase 3). 3D is out of scope.
 
 ## What it simulates
 
-2D linear acoustics (pressure and particle velocity on a staggered Yee grid, second order in space and time):
-room modes and standing waves, baffles and sound shadows, diffraction around obstacles, reflection and absorption by
-materials, phased-array beam steering.
+Two modes, selected with `mode` in `create_simulation`, both on a staggered Yee grid (second order in space and time):
 
-* Grid spacing and time step are chosen automatically from `f_max` and the fastest sound speed (CFL-stable).
-* Boundaries per wall: `rigid`, `pressure_release`, or `absorbing` (graded damping layer added outside the domain,
-  about -78 dB residual).
-* Materials are defined by density and sound speed (impedance) plus an optional matched damping.
+* **`acoustic`** (default): linear acoustics, i.e. pressure and particle velocity. Room modes and standing waves,
+  baffles and sound shadows, diffraction, reflection and absorption by materials, phased-array beam steering.
+* **`em`**: 2D TM<sub>z</sub> Maxwell equations (Ez, Hx, Hy in SI units). Dielectrics (lenses, slabs), conductors
+  and PEC/PMC walls, lossy media, slit and aperture diffraction, Wi-Fi style room coverage, antenna arrays and
+  waveguide-like structures. Internally the EM mode reuses the acoustic solver through the exact analogy
+  p = Ez, v = (-Hy, Hx), rho = mu, 1/kappa = epsilon (so rho*c is the wave impedance, and conductivity is an
+  electric-only loss).
+
+* Grid spacing and time step are chosen automatically from `f_max` and the fastest wave speed (CFL-stable). For `em`,
+  tell the grid the largest refractive index you will use with `max_refractive_index`.
+* Boundaries per wall: acoustic `rigid` / `pressure_release`, EM `pmc` / `pec` (the same two conditions), or
+  `absorbing` (graded matched-damping layer added outside the domain, about -78 dB residual; used instead of CPML,
+  which would not have improved on the target).
+* Materials are defined by density and sound speed (acoustic) or `epsilon_r`, `mu_r`, `sigma` (EM), plus an optional
+  matched damping.
 * Soft sources: point, line, phased array; sine, Ricker and Gaussian wavelets.
 
 ## Tools
 
 | Tool | Purpose |
 | --- | --- |
-| `create_simulation` | Domain size, `f_max`, medium, boundaries; returns `simulation_id`, grid and stability info |
-| `add_geometry` | Rectangle / circle / polygon with a material preset or custom `rho`, `c`, damping |
+| `create_simulation` | Mode, domain size, `f_max`, medium, boundaries; returns `simulation_id`, grid and stability info |
+| `add_geometry` | Rectangle / circle / polygon / convex lens with a material preset or custom properties |
 | `add_source` | Point, line or phased-array source with sine / Ricker / Gaussian wavelet |
-| `add_probe` | Virtual microphone recording p(t) |
-| `run_simulation` | Advance by `duration_s` or `steps`; optional RMS / intensity accumulation; wall-clock budget |
-| `inspect_field` | PNG heat map (pressure, velocity, rms, rms_db, intensity, material) **plus** JSON stats and probe spectra |
+| `add_probe` | Virtual sensor recording the primary field (p or Ez) over time |
+| `run_simulation` | Advance by `duration_s` or `steps`; optional RMS / flux accumulation; wall-clock budget |
+| `inspect_field` | PNG heat map (pressure/ez, velocity/h, rms, rms_db, intensity/poynting, material) **plus** JSON stats and probe spectra |
 | `get_probe_data` | Decimated time series and FFT peaks / spectrum per probe |
-| `get_simulation`, `list_simulations`, `list_materials` | Introspection |
+| `get_simulation`, `list_simulations`, `list_materials` | Introspection (`list_materials` takes `mode`) |
 | `remove_object`, `reset_simulation`, `delete_simulation` | Iterate and clean up |
 
-Conventions: SI units, x to the right, y up, origin at the lower-left corner. Amplitudes are in arbitrary linear
-pressure units (the model is linear, so only ratios and dB differences are meaningful).
+Conventions: SI units, x to the right, y up, origin at the lower-left corner. The model is linear, so source
+amplitudes only scale the result (EM fields are V/m for a unit-amplitude soft source; acoustic amplitudes are in
+arbitrary pressure units).
 
 ### Typical workflow
 
@@ -44,6 +54,10 @@ pressure units (the model is linear, so only ratios and dB differences are meani
 4. `inspect_field` with `field=rms_db` to see the shadow zone; `get_probe_data` for numbers
 
 For room modes use a Ricker pulse in a `rigid` room and read the probe spectrum peaks.
+
+EM example: `create_simulation` (`mode=em`, 1 m x 0.8 m, `f_max_hz` 4e9, `max_refractive_index` 2), `add_geometry`
+(`shape=lens`, `aperture` 0.4, `thickness` 0.1, `refractive_index` 2; the reply includes the thin-lens focal
+length), a `line` source at 3 GHz as a plane-wave emitter, run, then `inspect_field` with `field=rms`.
 
 ## Build and run
 
@@ -96,14 +110,17 @@ VS Code / GitHub Copilot (`.vscode/mcp.json`):
 
 `mvn test` includes physics checks against analytic results: arrival time r/c, 1/sqrt(r) cylindrical spreading,
 energy conservation in a closed rigid box, CFL stability threshold, rectangular-room modes (within 1.5 %),
-absorbing-layer residual, impedance-step reflection coefficient, and wall reflection signs. An MCP integration test
-drives the real server over stdio.
+absorbing-layer residual, impedance-step reflection coefficient, and wall reflection signs. EM mode adds speed of
+light arrival time, the Fresnel coefficient of a glass interface (-0.2), PEC/PMC reflection signs, lossy-medium
+attenuation exp(-alpha L), PEC blocking, and the focal position of a convex lens. An MCP integration test drives the
+real server over stdio.
 
 ## Limitations
 
 * 2D only; no 3D or out-of-plane propagation. Cylindrical (1/sqrt(r)) spreading differs from real 3D sound.
 * Geometry is staircased to the grid (error about one cell); thin features narrower than a cell are widened.
-* Linear, lossless-by-default air; no flow, no frequency-dependent absorption.
+* Linear, lossless-by-default media; no flow, no frequency-dependent absorption or dispersion (EM materials are
+  frequency-independent; metals are modelled as high-conductivity or PEC, without skin-effect subgrid modelling).
 * Numerical dispersion grows with distance; the default 20 points per wavelength keeps it small for rooms.
 
 ## License

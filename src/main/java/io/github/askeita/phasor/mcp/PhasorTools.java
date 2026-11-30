@@ -4,6 +4,7 @@ import io.github.askeita.phasor.session.Session;
 import io.github.askeita.phasor.session.SessionManager;
 import io.github.askeita.phasor.sim.GridSpec;
 import io.github.askeita.phasor.sim.PhasorException;
+import io.github.askeita.phasor.sim.Physics;
 import io.github.askeita.phasor.sim.Simulation;
 import io.github.askeita.phasor.sim.bc.WallType;
 import io.github.askeita.phasor.sim.bc.Walls;
@@ -61,55 +62,68 @@ final class PhasorTools {
                 .number("domain_height_m", "Domain size along y in metres.", true)
                 .number("f_max_hz", "Highest frequency of interest in Hz. Sets the grid spacing "
                         + "(dx = c / (f_max * points_per_wavelength)); cost grows with f_max^3.", true)
-                .string("mode", "Physics mode. Only 'acoustic' (2D pressure waves) is available.", false, "acoustic")
+                .string("mode", "Physics: 'acoustic' (2D pressure waves, default) or 'em' (2D TM_z electromagnetics: "
+                        + "field Ez with Hx, Hy; SI units V/m, A/m).", false, "acoustic", "em")
                 .number("points_per_wavelength", "Grid points per wavelength at f_max (6-60, default 20).", false)
-                .string("medium", "Background medium preset (see list_materials). Default 'air'.", false)
-                .number("medium_density_kg_m3", "Custom background density; use together with medium_speed_m_s.", false)
-                .number("medium_speed_m_s", "Custom background sound speed; use together with medium_density_kg_m3.",
-                        false)
-                .string("boundary", "Boundary type for all four walls: 'rigid' (sound-hard mirror), "
-                        + "'pressure_release' (sound-soft, inverts reflections) or 'absorbing' (open space, graded "
-                        + "damping layer added outside the domain). Default 'absorbing'.", false,
-                        "rigid", "pressure_release", "absorbing")
+                .string("medium", "Background medium preset (see list_materials). Default 'air' (acoustic) or "
+                        + "'vacuum' (em).", false)
+                .number("medium_density_kg_m3", "acoustic: custom background density; use together with "
+                        + "medium_speed_m_s.", false)
+                .number("medium_speed_m_s", "acoustic: custom background sound speed; use together with "
+                        + "medium_density_kg_m3.", false)
+                .number("medium_epsilon_r", "em: custom background relative permittivity (default 1).", false)
+                .string("boundary", "Boundary type for all four walls. acoustic: 'rigid' (sound-hard mirror), "
+                        + "'pressure_release' (sound-soft, inverts reflections). em: 'pec' (perfect electric "
+                        + "conductor, = pressure_release) or 'pmc' (perfect magnetic conductor, = rigid). "
+                        + "'absorbing' = open space (graded matched damping layer added outside the domain). "
+                        + "Default 'absorbing'.", false,
+                        "absorbing", "rigid", "pressure_release", "pec", "pmc")
                 .object("boundaries", "Per-wall override, e.g. {\"left\":\"rigid\",\"top\":\"absorbing\"}. Keys: left, "
                         + "right, bottom, top. Walls not listed use 'boundary'.")
-                .number("max_speed_m_s", "Largest sound speed you will use in any material. It sets the time step "
-                        + "(CFL). Materials faster than this are clamped with impedance preserved. Default 1.5 x "
-                        + "medium speed.", false)
-                .number("min_speed_m_s", "Slowest sound speed you will use (default: medium speed). Lower values "
-                        + "give a finer grid.", false)
+                .number("max_speed_m_s", "Largest wave speed you will use in any material. It sets the time step "
+                        + "(CFL). Materials faster than this are clamped with impedance preserved. Default: 1.5 x "
+                        + "medium speed (acoustic), medium speed (em).", false)
+                .number("min_speed_m_s", "Slowest wave speed you will use (default: medium speed). Lower values "
+                        + "give a finer grid. For em prefer max_refractive_index.", false)
+                .number("max_refractive_index", "em: largest refractive index sqrt(eps_r*mu_r) of any dielectric "
+                        + "you will add (default 1). The grid is refined so the wavelength inside it is still "
+                        + "resolved.", false)
                 .number("cfl", "Courant number in (0, 1]; time step = cfl * dx / (c_max * sqrt(2)). Default 0.9.",
                         false)
                 .integer("absorber_cells", "Thickness of the absorbing layer in cells (8-100, default 20).", false)
                 .build();
         return new ToolDef("create_simulation",
-                "Create a 2D acoustic FDTD simulation (x to the right, y up, origin at the lower-left corner, SI "
-                        + "units). Automatically picks a stable grid spacing and time step. Returns the "
-                        + "simulation_id used by all other tools. Typical workflow: create_simulation -> add_geometry "
-                        + "-> add_source -> add_probe -> run_simulation -> inspect_field.",
+                "Create a 2D wave simulation (FDTD): acoustic pressure waves or electromagnetic TM_z fields (x to the "
+                        + "right, y up, origin at the lower-left corner, SI units). Automatically picks a stable grid "
+                        + "spacing and time step. Returns the simulation_id used by all other tools. Typical "
+                        + "workflow: create_simulation -> add_geometry -> add_source -> add_probe -> "
+                        + "run_simulation -> inspect_field.",
                 schema, ToolResults.guarded("create_simulation", this::doCreate));
     }
 
     private McpSchema.CallToolResult doCreate(Args a) {
-        String mode = a.str("mode", "acoustic");
-        if (!mode.equalsIgnoreCase("acoustic")) {
-            throw new PhasorException("mode '" + mode + "' is not available; only 'acoustic' is implemented");
-        }
-        Material medium = parseMedium(a);
+        Physics physics = Physics.parse(a.str("mode", "acoustic"));
+        Material medium = parseMedium(physics, a);
         WallType base = WallType.parse(a.str("boundary", "absorbing"));
         Map<String, Object> per = a.obj("boundaries");
         Walls walls = new Walls(wall(per, "left", base), wall(per, "right", base), wall(per, "bottom", base),
                 wall(per, "top", base));
+        double defaultMax = physics == Physics.EM ? medium.c() : 1.5 * medium.c();
+        double n = a.num("max_refractive_index", 1);
+        if (n < 1) {
+            throw new PhasorException("max_refractive_index must be >= 1");
+        }
         Simulation.Params params = new Simulation.Params(a.requireNum("domain_width_m"),
                 a.requireNum("domain_height_m"), a.requireNum("f_max_hz"), a.num("points_per_wavelength", 20), medium,
-                walls, a.num("max_speed_m_s", 1.5 * medium.c()), a.num("min_speed_m_s", medium.c()),
-                a.num("cfl", 0.9), a.integer("absorber_cells", 20), 0);
+                walls, a.num("max_speed_m_s", defaultMax),
+                a.num("min_speed_m_s", physics == Physics.EM ? medium.c() / n : medium.c()),
+                a.num("cfl", 0.9), a.integer("absorber_cells", 20), 0, physics);
         Simulation sim = sessions.create(params);
         GridSpec g = sim.grid();
 
         Map<String, Object> out = new LinkedHashMap<>();
         out.put("simulation_id", sim.id());
-        out.put("mode", "acoustic");
+        out.put("mode", physics.id());
         out.put("domain_m", Map.of("width", r(g.lengthX()), "height", r(g.lengthY())));
         Map<String, Object> grid = new LinkedHashMap<>();
         grid.put("nx", g.nx());
@@ -121,41 +135,67 @@ final class PhasorTools {
         out.put("time_step_s", r(g.dt()));
         out.put("steps_per_second_of_sim_time", r(1 / g.dt()));
         out.put("courant_number", r(params.cfl()));
-        out.put("medium", describe(medium));
-        out.put("boundaries", Map.of("left", sim.params().walls().left().id(), "right",
-                sim.params().walls().right().id(), "bottom", sim.params().walls().bottom().id(), "top",
-                sim.params().walls().top().id()));
+        out.put("medium", describe(physics, medium));
+        out.put("boundaries", boundaries(sim.params().walls(), physics));
         out.put("speed_limits_m_s", Map.of("min", r(params.minSpeed()), "max", r(params.maxSpeed())));
         out.put("memory_mb", Math.round(sim.memoryBytes() / 1048576.0 * 10) / 10.0);
         out.put("note", "Domain width/height were rounded up to whole cells. Coordinates for all tools are in metres "
-                + "within [0, width] x [0, height]. Amplitudes are in arbitrary linear pressure units.");
+                + "within [0, width] x [0, height]. "
+                + (physics == Physics.EM
+                ? "Fields are in SI units (Ez in V/m for amplitude 1 = 1 V/m soft source)."
+                : "Amplitudes are in arbitrary linear pressure units."));
         return ToolResults.json(out);
+    }
+
+    private static Map<String, Object> boundaries(Walls w, Physics physics) {
+        Map<String, Object> m = new LinkedHashMap<>();
+        m.put("left", w.left().id(physics));
+        m.put("right", w.right().id(physics));
+        m.put("bottom", w.bottom().id(physics));
+        m.put("top", w.top().id(physics));
+        return m;
     }
 
     private static WallType wall(Map<String, Object> per, String key, WallType fallback) {
         return per != null && per.get(key) != null ? WallType.parse(per.get(key).toString()) : fallback;
     }
 
-    private static Material parseMedium(Args a) {
+    private static Material parseMedium(Physics physics, Args a) {
+        if (physics == Physics.EM) {
+            if (a.has("medium_epsilon_r")) {
+                return Material.em("custom", a.requireNum("medium_epsilon_r"), 1, 0, 0);
+            }
+            return preset(physics, a.str("medium", "vacuum"));
+        }
         if (a.has("medium_density_kg_m3") || a.has("medium_speed_m_s")) {
             return new Material("custom", a.requireNum("medium_density_kg_m3"), a.requireNum("medium_speed_m_s"), 0);
         }
-        return preset(a.str("medium", "air"));
+        return preset(physics, a.str("medium", "air"));
     }
 
-    private static Material preset(String name) {
-        return MaterialLibrary.find(name).orElseThrow(() -> new PhasorException("unknown material '" + name
-                + "'. Available presets: " + MaterialLibrary.all().keySet()
-                + " (or give explicit rho and c)"));
+    private static Material preset(Physics physics, String name) {
+        return MaterialLibrary.find(physics, name).orElseThrow(() -> new PhasorException("unknown material '" + name
+                + "'. Available presets: " + MaterialLibrary.all(physics).keySet()
+                + (physics == Physics.EM ? " (or give epsilon_r / refractive_index)" : " (or give explicit rho and c)")));
     }
 
-    private static Map<String, Object> describe(Material m) {
+    private static Map<String, Object> describe(Physics physics, Material m) {
         Map<String, Object> out = new LinkedHashMap<>();
         out.put("name", m.name());
-        out.put("density_kg_m3", r(m.rho()));
-        out.put("speed_m_s", r(m.c()));
-        out.put("impedance_rayl", r(m.impedance()));
-        out.put("damping_per_s", r(m.damping()));
+        if (physics == Physics.EM) {
+            out.put("epsilon_r", r(m.epsR()));
+            out.put("mu_r", r(m.muR()));
+            out.put("refractive_index", r(Material.C0 / m.c()));
+            out.put("sigma_s_per_m", r(m.sigma()));
+            out.put("wave_speed_m_s", r(m.c()));
+            out.put("impedance_ohm", r(m.impedance()));
+            out.put("matched_damping_per_s", r(m.damping()));
+        } else {
+            out.put("density_kg_m3", r(m.rho()));
+            out.put("speed_m_s", r(m.c()));
+            out.put("impedance_rayl", r(m.impedance()));
+            out.put("damping_per_s", r(m.damping()));
+        }
         return out;
     }
 
@@ -165,24 +205,37 @@ final class PhasorTools {
         Map<String, Object> schema = Schema.object()
                 .string("simulation_id", "Simulation id.", true)
                 .string("shape", "Obstacle shape. rect: x, y (lower-left corner), width, height. circle: x, y (centre), "
-                        + "radius. polygon: points [[x,y],...].", true, "rect", "circle", "polygon")
-                .number("x", "rect lower-left x, or circle centre x [m].", false)
-                .number("y", "rect lower-left y, or circle centre y [m].", false)
+                        + "radius. polygon: points [[x,y],...]. lens: biconvex lens centred at x, y with aperture "
+                        + "(height across the optical axis), thickness (centre thickness along the axis) and "
+                        + "axis_deg (optical axis direction, 0 = +x); the material's speed contrast makes it "
+                        + "converge waves.", true, "rect", "circle", "polygon", "lens")
+                .number("x", "rect lower-left x, or circle/lens centre x [m].", false)
+                .number("y", "rect lower-left y, or circle/lens centre y [m].", false)
                 .number("width", "rect width [m].", false)
                 .number("height", "rect height [m].", false)
                 .number("radius", "circle radius [m].", false)
+                .number("aperture", "lens: full height across the optical axis [m].", false)
+                .number("thickness", "lens: centre thickness along the optical axis [m].", false)
+                .number("axis_deg", "lens: optical axis direction in degrees (default 0 = +x).", false)
                 .points("points", "polygon vertices [[x,y],...] in metres.", false)
-                .string("material", "Material preset: air, helium, water, wood, glass, concrete, steel, rigid, "
-                        + "foam_absorber (see list_materials). Reflection follows from impedance rho*c.", false)
-                .number("rho", "Custom density [kg/m^3] (use with c instead of material).", false)
-                .number("c", "Custom sound speed [m/s].", false)
+                .string("material", "Material preset (see list_materials; depends on the simulation mode). Reflection "
+                        + "follows from the wave impedance.", false)
+                .number("rho", "acoustic: custom density [kg/m^3] (use with c instead of material).", false)
+                .number("c", "acoustic: custom sound speed [m/s].", false)
+                .number("epsilon_r", "em: relative permittivity (alternative to material).", false)
+                .number("mu_r", "em: relative permeability (default 1).", false)
+                .number("refractive_index", "em: refractive index n (sets epsilon_r = n^2, alternative to "
+                        + "epsilon_r).", false)
+                .number("sigma_s_per_m", "em: electrical conductivity [S/m]; attenuates the E field only "
+                        + "(lossy dielectric or, when large, a metal).", false)
                 .number("damping_per_s", "Matched damping rate [1/s] (impedance-neutral absorption); amplitude decays "
                         + "as exp(-damping*distance/c).", false)
                 .build();
         return new ToolDef("add_geometry",
-                "Add an obstacle or region with different acoustic material (wall, baffle, absorber panel, water "
-                        + "pocket...). Later shapes overwrite earlier ones where they overlap. Shapes are rasterised to "
-                        + "grid cells (accuracy about one cell); a thickness below one cell is widened to one cell.",
+                "Add an obstacle or region with a different material (acoustic: wall, baffle, absorber panel, water "
+                        + "pocket; em: dielectric block, lens, metal plate, slit screen...). Later shapes overwrite "
+                        + "earlier ones where they overlap. Shapes are rasterised to grid cells (accuracy about one "
+                        + "cell); a thickness below one cell is widened to one cell.",
                 schema, ToolResults.guarded("add_geometry", this::doAddGeometry));
     }
 
@@ -192,28 +245,30 @@ final class PhasorTools {
                     new Shape.Rect(a.requireNum("x"), a.requireNum("y"), a.requireNum("width"), a.requireNum("height"));
             case "circle" -> new Shape.Circle(a.requireNum("x"), a.requireNum("y"), a.requireNum("radius"));
             case "polygon" -> new Shape.Polygon(a.points("points"));
-            default -> throw new PhasorException("shape must be rect, circle or polygon");
+            case "lens" -> new Shape.Lens(a.requireNum("x"), a.requireNum("y"), a.requireNum("aperture"),
+                    a.requireNum("thickness"), a.num("axis_deg", 0));
+            default -> throw new PhasorException("shape must be rect, circle, polygon or lens");
         };
-        Material material;
-        if (a.has("rho") || a.has("c")) {
-            material = new Material("custom", a.requireNum("rho"), a.requireNum("c"), a.num("damping_per_s", 0));
-        } else if (a.has("material")) {
-            Material base = preset(a.requireStr("material"));
-            material = a.has("damping_per_s")
-                    ? new Material(base.name(), base.rho(), base.c(), a.num("damping_per_s", 0)) : base;
-        } else {
-            throw new PhasorException("specify 'material' (preset) or both 'rho' and 'c'. Presets: "
-                    + MaterialLibrary.all().keySet());
-        }
         return sessions.withSimulation(a.requireStr("simulation_id"), sim -> {
+            Physics physics = sim.params().physics();
+            Material material = parseGeometryMaterial(physics, a);
             Simulation.GeometryEntry g = sim.addGeometry(shape, material);
             Map<String, Object> out = new LinkedHashMap<>();
             out.put("geometry_id", g.id());
             out.put("shape", g.shape().describe());
             out.put("cells_covered", g.cells());
-            out.put("material", describe(g.requested()));
+            out.put("material", describe(physics, g.requested()));
+            if (shape instanceof Shape.Lens lens) {
+                double n = sim.params().medium().c() / material.c();
+                if (n > 1.0001) {
+                    out.put("focal_length_m", r(lens.focalLength(n)));
+                } else {
+                    out.put("lens_note", "material is not slower than the background (n <= 1), so the lens "
+                            + "diverges waves");
+                }
+            }
             if (!g.effective().equals(g.requested())) {
-                out.put("material_used_in_solver", describe(g.effective()));
+                out.put("material_used_in_solver", describe(physics, g.effective()));
             }
             if (!g.warnings().isEmpty()) {
                 out.put("warnings", g.warnings());
@@ -221,6 +276,50 @@ final class PhasorTools {
             out.put("geometry_count", sim.geometry().size());
             return ToolResults.json(out);
         });
+    }
+
+    private static Material parseGeometryMaterial(Physics physics, Args a) {
+        if (physics == Physics.EM) {
+            if (a.has("rho") || a.has("c")) {
+                throw new PhasorException("rho/c are acoustic arguments; in em mode use material, epsilon_r or "
+                        + "refractive_index (plus mu_r, sigma_s_per_m)");
+            }
+            if (a.has("epsilon_r") || a.has("refractive_index")) {
+                if (a.has("epsilon_r") && a.has("refractive_index")) {
+                    throw new PhasorException("give either epsilon_r or refractive_index, not both");
+                }
+                double mu = a.num("mu_r", 1);
+                double eps = a.has("epsilon_r") ? a.requireNum("epsilon_r")
+                        : Math.pow(a.requireNum("refractive_index"), 2) / mu;
+                return Material.em(a.has("refractive_index") ? "n=" + a.requireNum("refractive_index") : "custom",
+                        eps, mu, a.num("sigma_s_per_m", 0), a.num("damping_per_s", 0));
+            }
+            if (a.has("material")) {
+                Material base = preset(physics, a.requireStr("material"));
+                if (a.has("sigma_s_per_m") || a.has("damping_per_s") || a.has("mu_r")) {
+                    return Material.em(base.name(), base.epsR(), a.num("mu_r", base.muR()),
+                            a.num("sigma_s_per_m", base.sigma()), a.num("damping_per_s", base.damping()));
+                }
+                return base;
+            }
+            throw new PhasorException("specify 'material' (preset), 'epsilon_r' or 'refractive_index'. Presets: "
+                    + MaterialLibrary.all(physics).keySet());
+        }
+        for (String k : new String[]{"epsilon_r", "mu_r", "refractive_index", "sigma_s_per_m"}) {
+            if (a.has(k)) {
+                throw new PhasorException("'" + k + "' is an em argument; this simulation is acoustic");
+            }
+        }
+        if (a.has("rho") || a.has("c")) {
+            return new Material("custom", a.requireNum("rho"), a.requireNum("c"), a.num("damping_per_s", 0));
+        }
+        if (a.has("material")) {
+            Material base = preset(physics, a.requireStr("material"));
+            return a.has("damping_per_s")
+                    ? new Material(base.name(), base.rho(), base.c(), a.num("damping_per_s", 0)) : base;
+        }
+        throw new PhasorException("specify 'material' (preset) or both 'rho' and 'c'. Presets: "
+                + MaterialLibrary.all(physics).keySet());
     }
 
     // ------------------------------------------------------------------ add_source
@@ -363,8 +462,8 @@ final class PhasorTools {
             out.put("truncated", res.truncated());
             out.put("sim_time_s", r(res.time()));
             out.put("total_steps", sim.steps());
-            out.put("pressure_max", r(res.maxPressure()));
-            out.put("pressure_min", r(res.minPressure()));
+            out.put(sim.params().physics().fieldName() + "_max", r(res.maxPressure()));
+            out.put(sim.params().physics().fieldName() + "_min", r(res.minPressure()));
             out.put("energy_in_domain_j_per_m", r(res.energyDomain()));
             out.put("accumulated_steps", sim.solver().accumulatedSteps());
             out.put("wall_time_s", r(res.wallSeconds()));
@@ -386,10 +485,13 @@ final class PhasorTools {
     private ToolDef inspectField() {
         Map<String, Object> schema = Schema.object()
                 .string("simulation_id", "Simulation id.", true)
-                .string("field", "pressure (instantaneous, signed), velocity (instantaneous particle speed), rms "
-                        + "(time-averaged RMS pressure), rms_db (RMS in dB below its maximum), intensity (magnitude "
-                        + "of time-averaged acoustic intensity), material (impedance map, log scale). Default pressure.",
-                        false, "pressure", "velocity", "rms", "rms_db", "intensity", "material")
+                .string("field", "acoustic: pressure | velocity (particle speed) | rms | rms_db | intensity | material. "
+                        + "em: ez (alias pressure) | h (alias velocity, |H|) | rms (E_rms) | rms_db | poynting "
+                        + "(alias intensity, |S|) | material (wave impedance). rms_db is the RMS in dB below its "
+                        + "maximum; rms/rms_db/intensity need accumulation from run_simulation. Default: the "
+                        + "primary field (pressure or ez).",
+                        false, "pressure", "ez", "velocity", "h", "rms", "rms_db", "intensity", "poynting",
+                        "material")
                 .string("scale", "Colour range: 'auto' (default) or a number giving +/- limit (pressure) or maximum "
                         + "(others). Use the same number across calls to compare frames.", false)
                 .number("db_range", "Dynamic range of rms_db in dB (default 40).", false)
@@ -419,37 +521,39 @@ final class PhasorTools {
     private McpSchema.CallToolResult inspect(Simulation sim, Args a) throws java.io.IOException {
         sim.ensureMaterials();
         GridSpec g = sim.grid();
-        String field = a.str("field", "pressure").toLowerCase();
+        Physics ph = sim.params().physics();
+        String field = canonicalField(a.str("field", ph.fieldName()).toLowerCase());
         float[] data;
         boolean signed = false;
         io.github.askeita.phasor.render.ColorMaps map = io.github.askeita.phasor.render.ColorMaps.SEQUENTIAL;
         String unit = "a.u.";
         String title;
-        String time = "t=%.4g ms".formatted(sim.time() * 1000);
+        String time = "t=" + fmtTime(sim.time());
         long acc = sim.solver().accumulatedSteps();
-        String accSpan = "last %d steps (%.4g ms)".formatted(acc, acc * g.dt() * 1000);
+        String accSpan = "last %d steps (%s)".formatted(acc, fmtTime(acc * g.dt()));
+        boolean em = ph == Physics.EM;
         switch (field) {
             case "pressure" -> {
                 data = sim.solver().physicalPressure();
                 signed = true;
                 map = io.github.askeita.phasor.render.ColorMaps.DIVERGING;
-                unit = "p [a.u.]";
-                title = "Pressure, " + time;
+                unit = ph.symbol() + " [" + ph.primaryUnit() + "]";
+                title = (em ? "Electric field Ez, " : "Pressure, ") + time;
             }
             case "velocity" -> {
                 data = sim.solver().physicalVelocityMagnitude();
-                unit = "|v| [a.u.]";
-                title = "Particle speed, " + time;
+                unit = ph.flowSymbol() + " [" + ph.flowUnit() + "]";
+                title = (em ? "Magnetic field magnitude, " : "Particle speed, ") + time;
             }
             case "rms" -> {
                 data = requireAccumulated(sim.solver().physicalRms());
-                unit = "p_rms [a.u.]";
-                title = "RMS pressure over " + accSpan;
+                unit = ph.symbol() + "_rms [" + ph.primaryUnit() + "]";
+                title = (em ? "RMS electric field over " : "RMS pressure over ") + accSpan;
             }
             case "intensity" -> {
                 data = requireAccumulated(sim.solver().physicalIntensity());
-                unit = "|I| [a.u.]";
-                title = "Mean intensity over " + accSpan;
+                unit = ph.fluxSymbol() + " [" + ph.fluxUnit() + "]";
+                title = (em ? "Mean Poynting flux over " : "Mean intensity over ") + accSpan;
             }
             case "rms_db" -> {
                 float[] rms = requireAccumulated(sim.solver().physicalRms());
@@ -464,7 +568,7 @@ final class PhasorTools {
                     data[k] = (float) Math.max(-range, db);
                 }
                 unit = "dB re max";
-                title = "RMS pressure level over " + accSpan;
+                title = (em ? "RMS electric field level over " : "RMS pressure level over ") + accSpan;
             }
             case "material" -> {
                 float[] z = sim.solver().physicalImpedance();
@@ -473,8 +577,8 @@ final class PhasorTools {
                     data[k] = (float) Math.log10(z[k]);
                 }
                 map = io.github.askeita.phasor.render.ColorMaps.GRAYSCALE;
-                unit = "log10 Z [Rayl]";
-                title = "Acoustic impedance rho*c";
+                unit = em ? "log10 eta [ohm]" : "log10 Z [Rayl]";
+                title = em ? "Wave impedance sqrt(mu/eps)" : "Acoustic impedance rho*c";
             }
             default -> throw new PhasorException("unknown field '" + field + "'");
         }
@@ -567,6 +671,31 @@ final class PhasorTools {
         return ToolResults.imageWithJson(png, out);
     }
 
+    private static String fmtTime(double seconds) {
+        double a = Math.abs(seconds);
+        if (a >= 1) {
+            return "%.4g s".formatted(seconds);
+        } else if (a >= 1e-3 || a == 0) {
+            return "%.4g ms".formatted(seconds * 1e3);
+        } else if (a >= 1e-6) {
+            return "%.4g us".formatted(seconds * 1e6);
+        } else if (a >= 1e-9) {
+            return "%.4g ns".formatted(seconds * 1e9);
+        }
+        return "%.4g ps".formatted(seconds * 1e12);
+    }
+
+    private static String canonicalField(String f) {
+        return switch (f) {
+            case "pressure", "p", "ez", "e", "e_z" -> "pressure";
+            case "velocity", "v", "h", "hmag", "h_mag" -> "velocity";
+            case "intensity", "poynting", "s" -> "intensity";
+            case "rms", "rms_db", "material" -> f;
+            default -> throw new PhasorException("unknown field '" + f
+                    + "'. Use pressure|ez, velocity|h, rms, rms_db, intensity|poynting, material");
+        };
+    }
+
     private static float[] requireAccumulated(float[] data) {
         if (data == null) {
             throw new PhasorException("no accumulated statistics yet: call run_simulation with accumulate=true "
@@ -654,16 +783,15 @@ final class PhasorTools {
                     GridSpec g = sim.grid();
                     Map<String, Object> out = new LinkedHashMap<>();
                     out.put("simulation_id", sim.id());
+                    out.put("mode", sim.params().physics().id());
                     out.put("domain_m", Map.of("width", r(g.lengthX()), "height", r(g.lengthY())));
                     out.put("grid", Map.of("nx", g.nx(), "ny", g.ny(), "dx_m", r(g.dx())));
                     out.put("time_step_s", r(g.dt()));
                     out.put("sim_time_s", r(sim.time()));
                     out.put("steps", sim.steps());
                     out.put("f_max_hz", r(sim.params().fMax()));
-                    out.put("medium", describe(sim.params().medium()));
-                    Walls w = sim.params().walls();
-                    out.put("boundaries", Map.of("left", w.left().id(), "right", w.right().id(), "bottom",
-                            w.bottom().id(), "top", w.top().id()));
+                    out.put("medium", describe(sim.params().physics(), sim.params().medium()));
+                    out.put("boundaries", boundaries(sim.params().walls(), sim.params().physics()));
                     List<Map<String, Object>> geo = new ArrayList<>();
                     for (Simulation.GeometryEntry e : sim.geometry()) {
                         geo.add(Map.of("id", e.id(), "shape", e.shape().describe(), "material", e.requested().name(),
@@ -760,15 +888,22 @@ final class PhasorTools {
     }
 
     private ToolDef listMaterials() {
-        return new ToolDef("list_materials", "List built-in acoustic material presets with density, sound speed, impedance "
-                + "and damping.", Schema.object().build(), ToolResults.guarded("list_materials", a -> {
+        Map<String, Object> schema = Schema.object()
+                .string("mode", "acoustic (default) or em.", false, "acoustic", "em").build();
+        return new ToolDef("list_materials", "List built-in material presets for a physics mode: acoustic (density, "
+                + "sound speed, impedance, damping) or em (epsilon_r, mu_r, conductivity, refractive index, "
+                + "impedance).", schema, ToolResults.guarded("list_materials", a -> {
+            Physics physics = Physics.parse(a.str("mode", "acoustic"));
             List<Map<String, Object>> list = new ArrayList<>();
-            for (Material m : MaterialLibrary.all().values()) {
-                list.add(describe(m));
+            for (Material m : MaterialLibrary.all(physics).values()) {
+                list.add(describe(physics, m));
             }
-            return ToolResults.json(Map.of("materials", list, "note", "Reflection at an interface follows "
-                    + "R = (Z2 - Z1)/(Z2 + Z1) with Z = rho*c. foam_absorber is impedance-matched to air, so it "
-                    + "absorbs without reflecting."));
+            return ToolResults.json(Map.of("mode", physics.id(), "materials", list, "note", physics == Physics.EM
+                    ? "Reflection at normal incidence follows R = (eta2 - eta1)/(eta2 + eta1), i.e. "
+                    + "(n1 - n2)/(n1 + n2) for non-magnetic media. 'absorber' is impedance-matched to vacuum and "
+                    + "absorbs without reflecting; 'pec'/'copper' are perfect/good conductors."
+                    : "Reflection at an interface follows R = (Z2 - Z1)/(Z2 + Z1) with Z = rho*c. foam_absorber is "
+                    + "impedance-matched to air, so it absorbs without reflecting."));
         }));
     }
 }
