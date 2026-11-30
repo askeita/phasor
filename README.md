@@ -117,6 +117,31 @@ VS Code / GitHub Copilot (`.vscode/mcp.json`):
 | `PHASOR_MAX_SESSIONS` | 8 | Concurrent simulations |
 | `PHASOR_SESSION_TTL_MINUTES` | 30 | Idle simulations are evicted after this time |
 | `PHASOR_MEMORY_BUDGET_MB` | min(1024, heap/2) | Total simulation memory (about 48 bytes per cell) |
+| `PHASOR_THREADS` | min(cores, 8) | Worker threads per FDTD step (1 = serial); grids under 150,000 cells always run serially |
+| `PHASOR_SIMD` | off | `1` selects the Vector API kernel (needs `--add-modules jdk.incubator.vector`, see below) |
+
+## Performance
+
+The step loops are split into row chunks over a shared `ForkJoinPool` (velocity phase, wall update, pressure phase,
+with a join between phases). Results are bit-identical to the serial run, which `ParallelKernelTest` checks.
+
+An optional SIMD kernel uses the incubating Vector API (no fused multiply-add, so it is also bit-identical).
+It is opt-in because the module must be enabled on the command line; without it Phasor silently uses the scalar kernel:
+
+```
+PHASOR_SIMD=1 java --add-modules jdk.incubator.vector -jar target/phasor-0.1.0-SNAPSHOT-all.jar
+```
+
+JMH benchmark (kept out of the server jar): `mvn -P bench package && java -jar target/benchmarks.jar`.
+Measured on a busy 4-thread laptop (2 physical cores), 4 x 3 m domain, ~650k cells, time per step:
+
+| Kernel | 1 thread | 2 threads | 4 threads |
+| --- | --- | --- | --- |
+| scalar | 6.8 ms (~96 M cell-updates/s) | 4.1 ms | 5.2 ms |
+| SIMD (128-bit) | 3.4 ms | 3.6 ms | 3.5 ms |
+
+The step is memory-bandwidth bound (nine float arrays), so SIMD gives about 2x and threads add little on top on
+this machine; expect better thread scaling on hardware with more memory channels. Numbers are noisy; re-measure locally.
 
 ## Validation
 

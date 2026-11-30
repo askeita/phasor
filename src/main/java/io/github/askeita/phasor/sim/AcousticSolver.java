@@ -26,6 +26,8 @@ public final class AcousticSolver {
     private final Walls walls;
     private final int nxT;
     private final int nyT;
+    private int threads = RowParallel.defaultThreadCount();
+    private FdtdKernel kernel = Kernels.defaultKernel();
 
     private final float[] p;
     private final float[] vx;
@@ -218,29 +220,42 @@ public final class AcousticSolver {
         return p[index];
     }
 
+    /** Number of worker threads used per step (1 = serial). Small grids always run serially. */
+    public void setThreads(int threads) {
+        this.threads = Math.max(1, threads);
+    }
+
+    public int threads() {
+        return threads;
+    }
+
+    /** Selects the SIMD kernel when {@code simd} is true and available; returns whether SIMD is now active. */
+    public boolean setSimd(boolean simd) {
+        kernel = simd && Kernels.simdAvailable() ? Kernels.simd() : Kernels.scalar();
+        return kernel == Kernels.simd() && Kernels.simdAvailable();
+    }
+
+    public String kernelName() {
+        return kernel.name();
+    }
+
     public void step() {
-        updateVelocity(0, nyT + 1);
+        int t = nxT * nyT >= RowParallel.MIN_CELLS ? threads : 1;
+        if (t <= 1) {
+            updateVelocity(0, nyT + 1);
+            updateWalls();
+            updatePressure(0, nyT);
+            return;
+        }
+        RowParallel.run(t, nyT + 1, this::updateVelocity);
         updateWalls();
-        updatePressure(0, nyT);
+        RowParallel.run(t, nyT, this::updatePressure);
     }
 
     /** Updates interior vx faces of rows [j0, j1) and interior vy faces of rows [j0, j1) (face row j). */
     void updateVelocity(int j0, int j1) {
-        for (int j = j0; j < Math.min(j1, nyT); j++) {
-            int rowV = j * (nxT + 1);
-            int rowP = j * nxT;
-            for (int i = 1; i < nxT; i++) {
-                int k = rowV + i;
-                vx[k] = cax[k] * vx[k] - cbx[k] * (p[rowP + i] - p[rowP + i - 1]);
-            }
-        }
-        for (int j = Math.max(j0, 1); j < Math.min(j1, nyT); j++) {
-            int row = j * nxT;
-            for (int i = 0; i < nxT; i++) {
-                int k = row + i;
-                vy[k] = cay[k] * vy[k] - cby[k] * (p[k] - p[k - nxT]);
-            }
-        }
+        kernel.velocityX(vx, cax, cbx, p, nxT, j0, Math.min(j1, nyT));
+        kernel.velocityY(vy, cay, cby, p, nxT, Math.max(j0, 1), Math.min(j1, nyT));
     }
 
     /** Sound-soft walls: ghost pressure is -p, so the wall-face gradient is 2p/dx. Rigid walls keep v = 0. */
@@ -271,15 +286,7 @@ public final class AcousticSolver {
     }
 
     void updatePressure(int j0, int j1) {
-        for (int j = j0; j < j1; j++) {
-            int rowP = j * nxT;
-            int rowV = j * (nxT + 1);
-            for (int i = 0; i < nxT; i++) {
-                int k = rowP + i;
-                int kx = rowV + i;
-                p[k] = cap[k] * p[k] - cbp[k] * ((vx[kx + 1] - vx[kx]) + (vy[k + nxT] - vy[k]));
-            }
-        }
+        kernel.pressure(p, cap, cbp, vx, vy, nxT, j0, j1);
     }
 
     /** Adds the current step to the running mean-square pressure and mean intensity (physical domain only). */
